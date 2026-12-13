@@ -91,11 +91,20 @@ def _llm_answer(info, question: str, hits: list[dict]) -> str:
         return "".join(b.text for b in resp.content if b.type == "text").strip()
     import openai
 
-    client = openai.OpenAI(api_key=s.groq_api_key, base_url="https://api.groq.com/openai/v1", timeout=60.0)
+    from ..agent.llm import GEMINI_BASE_URL, GROQ_BASE_URL
+
+    if info.name == "gemini":
+        client = openai.OpenAI(api_key=s.gemini_api_key, base_url=GEMINI_BASE_URL, timeout=60.0)
+        extra = {"reasoning_effort": "low", "max_tokens": 4000}  # thinking tokens count towards max_tokens
+    else:
+        client = openai.OpenAI(api_key=s.groq_api_key, base_url=GROQ_BASE_URL, timeout=60.0)
+        extra = {"temperature": 0.2, "max_tokens": 1500}
     try:
-        resp = client.chat.completions.create(model=info.model, temperature=0.2, max_tokens=1500,
+        resp = client.chat.completions.create(model=info.model, **extra,
                                               messages=[{"role": "system", "content": SYSTEM_PROMPT},
                                                         {"role": "user", "content": user}])
     except openai.APIError as exc:
         raise LLMError(str(exc)[:200]) from exc
+    if not resp.choices:
+        raise LLMError("The model returned no answer.")
     return (resp.choices[0].message.content or "").strip()

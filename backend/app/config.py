@@ -62,11 +62,13 @@ class Settings:
         self.max_field_chars: int = int(os.getenv("MAX_FIELD_CHARS", "5000"))
 
         # LLM
-        self.llm_provider: str = os.getenv("LLM_PROVIDER", "").strip().lower()  # anthropic | groq | offline | ""
+        self.llm_provider: str = os.getenv("LLM_PROVIDER", "").strip().lower()  # anthropic | gemini | groq | offline | ""
         self.llm_model: str = os.getenv("LLM_MODEL", "").strip()
         self.llm_effort: str = os.getenv("LLM_EFFORT", "medium").strip() or "medium"
         self.anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "").strip()
         self.groq_api_key: str = os.getenv("GROQ_API_KEY", "").strip()
+        # Google AI Studio key for Gemini (GOOGLE_API_KEY is accepted as an alias)
+        self.gemini_api_key: str = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
         self.agent_max_steps: int = int(os.getenv("AGENT_MAX_STEPS", "6"))
 
         # RAG

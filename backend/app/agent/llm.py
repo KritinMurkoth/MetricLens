@@ -2,6 +2,8 @@
 
   anthropic  Claude via the official Anthropic SDK (default model claude-opus-5-5, adaptive thinking,
              server-side refusal fallback enabled).
+  gemini     Google Gemini through its OpenAI-compatible endpoint (default model gemini-3.8-flash). A free
+             Google AI Studio key is enough. Gemini 3 thought signatures are passed back on every tool turn.
   groq       Groq's OpenAI-compatible chat completions API (default model openai/gpt-oss-120b).
   offline    No LLM: a deterministic analyst that picks tools by keyword and writes a templated summary.
              Used automatically when no API key is configured, so the app is fully demonstrable offline.
@@ -20,7 +22,13 @@ from .tools import Toolbox
 
 log = logging.getLogger("metriclens.llm")
 
-DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "groq": "openai/gpt-oss-120b", "offline": "rule-based analyst"}
+DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "gemini": "gemini-3.8-flash", "groq": "openai/gpt-oss-120b",
+                  "offline": "rule-based analyst"}
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+# Gemini's documented placeholder for a tool call whose thought signature was not returned.
+GEMINI_SKIP_SIGNATURE = "skip_thought_signature_validator"
 
 
 class LLMError(RuntimeError):
@@ -40,7 +48,7 @@ class ProviderInfo:
 def resolve_provider() -> ProviderInfo:
     s = get_settings()
     wanted = s.llm_provider
-    keys = {"anthropic": s.anthropic_api_key, "groq": s.groq_api_key}
+    keys = {"anthropic": s.anthropic_api_key, "gemini": s.gemini_api_key, "groq": s.groq_api_key}
     if wanted == "offline":
         return ProviderInfo("offline", DEFAULT_MODELS["offline"])
     if wanted in keys:
@@ -50,7 +58,7 @@ def resolve_provider() -> ProviderInfo:
             return ProviderInfo(wanted, s.llm_model or DEFAULT_MODELS[wanted])
         return ProviderInfo("offline", DEFAULT_MODELS["offline"],
                             note=f"LLM_PROVIDER={wanted} but no API key is set; using the offline analyst.")
-    for name in ("anthropic", "groq"):
+    for name in ("anthropic", "gemini", "groq"):
         if keys[name]:
             return ProviderInfo(name, s.llm_model or DEFAULT_MODELS[name])
     return ProviderInfo("offline", DEFAULT_MODELS["offline"], note="No LLM API key configured; using the offline analyst.")
@@ -59,6 +67,8 @@ def resolve_provider() -> ProviderInfo:
 def run_llm(info: ProviderInfo, toolbox: Toolbox, history: list[dict], user_message: str, mode: str) -> str:
     if info.name == "anthropic":
         return _run_anthropic(info, toolbox, history, user_message)
+    if info.name == "gemini":
+        return _run_gemini(info, toolbox, history, user_message)
     if info.name == "groq":
         return _run_groq(info, toolbox, history, user_message)
     from .offline import run_offline
@@ -123,34 +133,70 @@ def _run_anthropic(info: ProviderInfo, toolbox: Toolbox, history: list[dict], us
     return "The analysis did not finish within the tool-call limit."
 
 
-# ------------------------------------------------------------------------------------------ Groq
+# ------------------------------------------------------------------------------------------ OpenAI-compatible
+def _gemini_schema(schema):
+    """Gemini's function declarations accept a subset of JSON Schema: drop the keywords it rejects."""
+    if isinstance(schema, dict):
+        return {k: _gemini_schema(v) for k, v in schema.items() if k not in ("additionalProperties", "$schema")}
+    if isinstance(schema, list):
+        return [_gemini_schema(v) for v in schema]
+    return schema
+
+
+def _run_gemini(info: ProviderInfo, toolbox: Toolbox, history: list[dict], user_message: str) -> str:
+    s = get_settings()
+    effort = s.llm_effort if s.llm_effort in ("minimal", "low", "medium", "high") else "medium"
+    return _run_openai_compatible(
+        info, toolbox, history, user_message, label="Gemini", api_key=s.gemini_api_key, base_url=GEMINI_BASE_URL,
+        # Gemini 3 is tuned for its default temperature; thinking tokens count towards max_tokens.
+        create_kwargs={"reasoning_effort": effort, "max_tokens": 16000},
+        schema=_gemini_schema, keep_thought_signatures=True,
+    )
+
+
 def _run_groq(info: ProviderInfo, toolbox: Toolbox, history: list[dict], user_message: str) -> str:
+    s = get_settings()
+    return _run_openai_compatible(info, toolbox, history, user_message, label="Groq", api_key=s.groq_api_key,
+                                  base_url=GROQ_BASE_URL, create_kwargs={"temperature": 0.2, "max_tokens": 4096})
+
+
+def _run_openai_compatible(info: ProviderInfo, toolbox: Toolbox, history: list[dict], user_message: str, *,
+                           label: str, api_key: str, base_url: str, create_kwargs: dict,
+                           schema=lambda x: x, keep_thought_signatures: bool = False) -> str:
     import openai
 
     s = get_settings()
-    client = openai.OpenAI(api_key=s.groq_api_key, base_url="https://api.groq.com/openai/v1", timeout=120.0)
+    client = openai.OpenAI(api_key=api_key, base_url=base_url, timeout=120.0)
     tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                               "parameters": t["input_schema"]}} for t in toolbox.specs]
+                                               "parameters": schema(t["input_schema"])}} for t in toolbox.specs]
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": user_message}]
     for step in range(s.agent_max_steps + 1):
         final_step = step == s.agent_max_steps
         try:
             resp = client.chat.completions.create(
                 model=info.model, messages=messages, tools=tools,
-                tool_choice="none" if final_step else "auto", temperature=0.2, max_tokens=4096,
+                tool_choice="none" if final_step else "auto", **create_kwargs,
             )
         except openai.AuthenticationError as exc:
-            raise LLMError("The Groq API key was rejected.") from exc
+            raise LLMError(f"The {label} API key was rejected.") from exc
         except openai.RateLimitError as exc:
-            raise LLMError("Groq rate limit reached; try again shortly.") from exc
+            raise LLMError(f"{label} rate limit reached; try again shortly.") from exc
         except openai.APIStatusError as exc:
-            raise LLMError(f"Groq API error ({exc.status_code}): {str(exc)[:200]}") from exc
+            raise LLMError(f"{label} API error ({exc.status_code}): {str(exc)[:200]}") from exc
         except openai.APIConnectionError as exc:
-            raise LLMError("Could not reach the Groq API.") from exc
+            raise LLMError(f"Could not reach the {label} API.") from exc
+        if not resp.choices:
+            raise LLMError(f"{label} returned no answer (the request may have been blocked).")
         msg = resp.choices[0].message
         if msg.tool_calls:
-            messages.append({"role": "assistant", "content": msg.content or "",
-                             "tool_calls": [tc.model_dump() for tc in msg.tool_calls]})
+            calls = [tc.model_dump(exclude_none=True) for tc in msg.tool_calls]
+            if keep_thought_signatures:
+                # Gemini 3 rejects the next turn unless each tool call carries back the thought signature it
+                # was sent with (extra_content.google.thought_signature). The SDK keeps that field; if the
+                # first call has none, Gemini's documented placeholder keeps the history valid.
+                first = calls[0].setdefault("extra_content", {}).setdefault("google", {})
+                first.setdefault("thought_signature", GEMINI_SKIP_SIGNATURE)
+            messages.append({"role": "assistant", "content": msg.content or "", "tool_calls": calls})
             for tc in msg.tool_calls:
                 try:
                     args = json.loads(tc.function.arguments or "{}")

@@ -49,11 +49,12 @@ The backend reads environment variables and an optional `backend/.env` file. Cop
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | *(empty)* | `anthropic`, `groq` or `offline`. If empty, the first provider with a key is used, otherwise offline. |
+| `LLM_PROVIDER` | *(empty)* | `anthropic`, `gemini`, `groq` or `offline`. If empty, the first provider with a key is used (in that order), otherwise offline. |
 | `ANTHROPIC_API_KEY` | | Claude API key. Instead of a key you can run `ant auth login` and set `LLM_PROVIDER=anthropic`; the SDK then finds the signed-in credentials. |
+| `GEMINI_API_KEY` | | Google Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) (free tier available). `GOOGLE_API_KEY` also works. |
 | `GROQ_API_KEY` | | Groq API key (OpenAI-compatible endpoint). |
-| `LLM_MODEL` | `claude-opus-5-5` / `openai/gpt-oss-120b` | Model override for the selected provider. |
-| `LLM_EFFORT` | `medium` | Claude effort level (`low`, `medium`, `high`). |
+| `LLM_MODEL` | `claude-opus-5-5` / `gemini-3.8-flash` / `openai/gpt-oss-120b` | Model override for the selected provider. |
+| `LLM_EFFORT` | `medium` | Reasoning effort for Claude and Gemini (`low`, `medium`, `high`). |
 | `AGENT_MAX_STEPS` | `6` | Maximum tool-use rounds per agent turn. |
 | `DATABASE_URL` | SQLite at `backend/data/metriclens.db` | Any SQLAlchemy URL. For PostgreSQL use `postgresql+psycopg://user:pw@host/db` and `pip install "psycopg[binary]"`. |
 | `UPLOAD_DIR`, `REPORTS_DIR`, `CHROMA_DIR` | under `backend/data/` | Where uploads, PDF reports and the vector index are stored. |
@@ -241,6 +242,7 @@ The page also has a chat. Each answer shows:
 Providers:
 
 - **Claude.** Anthropic SDK, `claude-opus-5-5` with adaptive thinking, an effort setting and server-side fallbacks.
+- **Gemini.** Google's OpenAI-compatible endpoint, `gemini-3.8-flash` by default. Tool schemas are trimmed to the JSON Schema subset Gemini accepts, and Gemini 3 thought signatures are sent back with every tool turn so multi-step tool use works.
 - **Groq.** OpenAI-compatible API.
 - **Offline.** A rule-based analyst that needs no network.
 
@@ -290,7 +292,7 @@ MetricLens/
 │   │   ├── schemas.py         request validation
 │   │   ├── services/          ingest (CSV validation) · metrics · evaluation · statistics ·
 │   │   │                      comparison (trends, emergence check, sensitivity) · experiments · report (PDF)
-│   │   ├── agent/             tools · llm (Claude / Groq loops) · offline analyst · guardrails · agent
+│   │   ├── agent/             tools · llm (Claude / Gemini / Groq loops) · offline analyst · guardrails · agent
 │   │   ├── rag/pipeline.py    PDF → chunks → embeddings → ChromaDB → cited retrieval
 │   │   └── routers/           datasets · experiments · agent · knowledge · reports
 │   ├── data/                  sample/ (demo CSVs) · papers/ (download the paper here) · runtime db, uploads, chroma, reports
@@ -328,7 +330,7 @@ cd backend
 python -m pytest -q
 ```
 
-Tests use a temporary database, upload folder and reports folder, and force the offline analyst. The Claude and Groq tool loops are tested against fake SDK clients, so the tests make no network calls and cost nothing.
+Tests use a temporary database, upload folder and reports folder, and force the offline analyst. The Claude, Gemini and Groq tool loops are tested against fake SDK clients, so the tests make no network calls and cost nothing.
 
 ```powershell
 cd frontend
@@ -344,7 +346,7 @@ For a production build of the frontend, run `npm run build` and serve `frontend/
 `vercel.json` deploys both parts as one Vercel project using **Services**: the FastAPI backend serves `/api/*` and the Vite frontend serves everything else.
 
 1. On vercel.com, import the GitHub repository. Keep **Root Directory** at `./` and the **Services** preset.
-2. Optional: under **Environment Variables**, add `ANTHROPIC_API_KEY` (or `GROQ_API_KEY`) for the LLM analyst. Without one, the offline analyst is used.
+2. Optional: under **Environment Variables**, add `GEMINI_API_KEY` (and `LLM_PROVIDER=gemini`), or `ANTHROPIC_API_KEY` or `GROQ_API_KEY`, for the LLM analyst. Without one, the offline analyst is used. Environment variables apply to new deployments only, so redeploy after adding one.
 3. Deploy.
 
 How the hosted version differs from a local run:
@@ -372,5 +374,5 @@ How the hosted version differs from a local run:
 - Token-level metrics depend on the tokenizer. MetricLens uses a fixed, documented tokenizer, not the models' own, so results are comparable across models but not with numbers from other tools.
 - Bootstrap CIs treat items as independent and do not model task clustering.
 - The demo data is simulated. Conclusions about it describe the generator, not real language models.
-- Live LLM calls were not exercised in development. The Groq endpoint was blocked from the development network, and no Anthropic credentials were configured. Both tool loops are covered by tests with mocked SDKs, and any provider failure falls back to the offline analyst.
+- Live LLM calls were not exercised in development. The Groq and Gemini endpoints were blocked from the development network, and no Anthropic credentials were configured. All three tool loops are covered by tests with mocked SDKs, and any provider failure falls back to the offline analyst.
 - Dataset and report file paths are stored as absolute paths. If you move the project folder, re-upload datasets or point `UPLOAD_DIR`/`REPORTS_DIR` at the old location.

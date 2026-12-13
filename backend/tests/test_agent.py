@@ -99,7 +99,7 @@ def test_anthropic_tool_loop(monkeypatch, exp):
 def test_groq_tool_loop(monkeypatch, exp):
     db, e = exp
     tc = NS(id="c1", type="function", function=NS(name="analyze_sample_size", arguments="{}"),
-            model_dump=lambda: {"id": "c1", "type": "function", "function": {"name": "analyze_sample_size", "arguments": "{}"}})
+            model_dump=lambda **kw: {"id": "c1", "type": "function", "function": {"name": "analyze_sample_size", "arguments": "{}"}})
     script = [
         NS(choices=[NS(message=NS(content=None, tool_calls=[tc]))]),
         NS(choices=[NS(message=NS(content="Sample size is limited.", tool_calls=None))]),
@@ -131,14 +131,83 @@ def test_groq_tool_loop(monkeypatch, exp):
     assert sent[1]["messages"][-1]["role"] == "tool" and sent[1]["messages"][-1]["tool_call_id"] == "c1"
 
 
+def _fake_openai(monkeypatch, script, sent, base_url_prefix):
+    class Completions:
+        def create(self, **kw):
+            sent.append(json.loads(json.dumps(kw)))  # snapshot: the loop keeps appending to the same list
+            return script.pop(0)
+
+    class FakeOpenAI:
+        def __init__(self, **kw):
+            assert kw["base_url"].startswith(base_url_prefix)
+            self.chat = NS(completions=Completions())
+
+    class Err(Exception):
+        pass
+
+    mod = types.ModuleType("openai")
+    mod.OpenAI = FakeOpenAI
+    for name in ("AuthenticationError", "RateLimitError", "APIStatusError", "APIConnectionError", "APIError"):
+        setattr(mod, name, Err)
+    monkeypatch.setitem(sys.modules, "openai", mod)
+
+
+def test_gemini_tool_loop_keeps_thought_signatures(monkeypatch, exp):
+    db, e = exp
+    dumped = {"id": "g1", "type": "function", "function": {"name": "analyze_sample_size", "arguments": "{}"},
+              "extra_content": {"google": {"thought_signature": "SIG-1"}}}
+    tc = NS(id="g1", type="function", function=NS(name="analyze_sample_size", arguments="{}"),
+            model_dump=lambda **kw: json.loads(json.dumps(dumped)))
+    script = [
+        NS(choices=[NS(message=NS(content=None, tool_calls=[tc]))]),
+        NS(choices=[NS(message=NS(content="Sample size is adequate.", tool_calls=None))]),
+    ]
+    sent: list = []
+    _fake_openai(monkeypatch, script, sent, "https://generativelanguage.googleapis.com")
+    monkeypatch.setattr(get_settings(), "gemini_api_key", "test")
+    tb = Toolbox(db=db, experiment=e)
+    out = llm.run_llm(ProviderInfo("gemini", "gemini-3.8-flash"), tb, [], "Is my dataset large enough?", "chat")
+    assert out == "Sample size is adequate."
+    assert sent[0]["model"] == "gemini-3.8-flash" and "temperature" not in sent[0]
+    # Gemini rejects additionalProperties in function declarations
+    assert "additionalProperties" not in json.dumps(sent[0]["tools"])
+    assistant, tool_msg = sent[1]["messages"][-2], sent[1]["messages"][-1]
+    assert assistant["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "SIG-1"
+    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "g1"
+
+
+def test_gemini_missing_signature_uses_placeholder(monkeypatch, exp):
+    db, e = exp
+    tc = NS(id="g2", type="function", function=NS(name="analyze_sample_size", arguments="{}"),
+            model_dump=lambda **kw: {"id": "g2", "type": "function",
+                                     "function": {"name": "analyze_sample_size", "arguments": "{}"}})
+    script = [NS(choices=[NS(message=NS(content=None, tool_calls=[tc]))]),
+              NS(choices=[NS(message=NS(content="Done.", tool_calls=None))])]
+    sent: list = []
+    _fake_openai(monkeypatch, script, sent, "https://generativelanguage.googleapis.com")
+    monkeypatch.setattr(get_settings(), "gemini_api_key", "test")
+    llm.run_llm(ProviderInfo("gemini", "gemini-3.8-flash"), Toolbox(db=db, experiment=e), [], "hi", "chat")
+    sig = sent[1]["messages"][-2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+    assert sig == llm.GEMINI_SKIP_SIGNATURE
+
+
 def test_provider_resolution(monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "anthropic_api_key", "")
+    monkeypatch.setattr(s, "gemini_api_key", "")
     monkeypatch.setattr(s, "groq_api_key", "")
+    monkeypatch.setattr(s, "llm_model", "")
     monkeypatch.setattr(s, "llm_provider", "")
     assert llm.resolve_provider().name == "offline"           # nothing configured
     monkeypatch.setattr(s, "llm_provider", "groq")
     assert llm.resolve_provider().name == "offline"           # groq needs a key
+    monkeypatch.setattr(s, "llm_provider", "gemini")
+    assert llm.resolve_provider().name == "offline"           # gemini needs a key
+    monkeypatch.setattr(s, "gemini_api_key", "k")
+    assert llm.resolve_provider().public()["model"] == "gemini-3.8-flash"
+    monkeypatch.setattr(s, "llm_provider", "")
+    assert llm.resolve_provider().name == "gemini"            # picked automatically from its key
+    monkeypatch.setattr(s, "gemini_api_key", "")
     monkeypatch.setattr(s, "llm_provider", "anthropic")
     assert llm.resolve_provider().name == "anthropic"         # SDK may find `ant auth login` credentials
 
